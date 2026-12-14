@@ -118,3 +118,36 @@ def test_bearer_token_middleware_requires_token():
     """Refuse to start without a configured token."""
     with pytest.raises(ValueError):
         main.BearerTokenMiddleware(_ok_app, "")
+
+
+@pytest.mark.parametrize(
+    "disable_auth, host, token, headers, expected_status",
+    [
+        pytest.param(True, "127.0.0.1", "", [], 200, id="disabled-on-loopback"),
+        pytest.param(True, "::1", "secret", [], 200, id="disabled-ignores-token"),
+        pytest.param(True, "localhost", "", [], 200, id="disabled-on-localhost"),
+        pytest.param(False, "127.0.0.1", "secret", [], 401, id="enabled-requires-token"),
+        pytest.param(False, "0.0.0.0", "secret", [(b"authorization", b"Bearer secret")], 200,
+                     id="enabled-valid-token"),
+    ],
+)
+def test_with_auth_is_off_only_with_disable_auth(disable_auth, host, token, headers, expected_status):
+    """DISABLE_AUTH=true on a loopback address lets requests through without a token."""
+    settings = main.Settings(disable_auth=disable_auth, listen_host=host, mcp_auth_token=token)
+
+    assert _call(main.with_auth(_ok_app, settings), headers) == expected_status
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.10", "mcp.example.org"])
+def test_disable_auth_refuses_non_loopback_hosts(host):
+    """Auth can never be turned off on an address reachable from other machines."""
+    settings = main.Settings(disable_auth=True, listen_host=host, mcp_auth_token="secret")
+
+    with pytest.raises(ValueError, match="loopback"):
+        main.with_auth(_ok_app, settings)
+
+
+def test_with_auth_requires_token_when_enabled():
+    """Without DISABLE_AUTH the server still refuses to start without a token."""
+    with pytest.raises(ValueError):
+        main.with_auth(_ok_app, main.Settings(disable_auth=False, mcp_auth_token=""))

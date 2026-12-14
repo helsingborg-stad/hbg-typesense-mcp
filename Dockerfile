@@ -8,6 +8,7 @@ RUN pip install --no-cache-dir uv \
     && uv sync --frozen
 
 COPY main.py /app/
+COPY sites /app/sites
 
 EXPOSE 8000
 

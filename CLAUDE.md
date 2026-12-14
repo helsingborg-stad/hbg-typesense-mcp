@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Minimal MCP (Model Context Protocol) server that wraps Typesense search. Single-file Python app (`main.py`) exposing one `search` tool over stateless HTTP using the MCP SDK.
+MCP (Model Context Protocol) server that wraps Typesense search for Helsingborg's websites. One instance serves every site: each Typesense collection has its own endpoint `/{collection}/mcp` with purpose-built tools, served over stateless HTTP using the MCP SDK. The old `/mcp` endpoint, where the model passes `collection_name`, is kept for migration.
 
 ## Commands
 
@@ -15,8 +15,8 @@ uv sync --frozen
 # Run the server
 uv run main.py
 
-# Run with hot reload (development mode)
-DEVELOPMENT=true uv run main.py
+# Run locally without a bearer token (loopback only; refuses to start otherwise)
+DISABLE_AUTH=true LISTEN_HOST=127.0.0.1 uv run main.py
 
 # Docker
 docker build -t hbg-typesense-mcp .
@@ -31,12 +31,16 @@ docker compose down
 
 ## Architecture
 
-Tool and server wiring lives in `main.py`, logging in `src/logger/`:
+Settings, auth, the legacy tools and app assembly (`build_app`) live in `main.py`; per-site endpoints live in `sites/`:
+- **`sites/server.py`** — `SiteRegistry` checks that a collection exists and probes whether it has event/exhibition fields (cached). `SiteDispatcher` is mounted at `/{collection}`, sets the `current_collection` contextvar and forwards to one of two shared `MCPServer`s (with or without `search_events`). The tools read the collection from that contextvar and never take it as a parameter.
+- **`sites/events.py`** — pure logic for `search_events`: date windows in Swedish time, Typesense filters, paging, occurrence selection and Swedish formatting.
+- **`sites/pages.py`** — `search_site`: runs several queries, merges them with reciprocal rank fusion, and turns HTML into excerpts.
+- **`sites/timeutil.py`** — Europe/Stockholm helpers (`timeutil.now()` is patched in tests).
 - **Settings** — `pydantic-settings` `BaseSettings` class loading from `.env` file. Required: `typesense_api_key`, `typesense_host`, `mcp_auth_token`.
-- **Auth** — `BearerTokenMiddleware` wraps the whole ASGI app; every HTTP request must send `Authorization: Bearer <MCP_AUTH_TOKEN>` or gets a 401. The server refuses to start if the token is empty.
+- **Auth** — `BearerTokenMiddleware` wraps the whole ASGI app; every HTTP request must send `Authorization: Bearer <MCP_AUTH_TOKEN>` or gets a 401. The server refuses to start if the token is empty. `with_auth()` applies it; the only bypass is `DISABLE_AUTH=true`, which is refused unless `LISTEN_HOST` is a loopback address (`127.0.0.1`, `::1`, `localhost`), so it cannot be used in Docker or behind Traefik.
 - **MCP server** — `FastMCP` configured for stateless HTTP with JSON responses and DNS rebinding protection. Configurable `allowed_hosts`/`allowed_origins`.
 - **Typesense client** — Initialized from settings, searches the configured collection across `post_title` and `content` fields.
-- **ASGI app** — `mcp.streamable_http_app()` wrapped in `RequestLoggingMiddleware`, served by uvicorn directly.
+- **ASGI app** — `build_app()` returns a Starlette app with the site mount and the legacy route; its lifespan runs every MCP server's session manager. Wrapped by `with_auth()` (normally `BearerTokenMiddleware`) and served by uvicorn directly.
 
 ## Logging
 

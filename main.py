@@ -1,5 +1,7 @@
 import hmac
+import ipaddress
 import logging
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import uvicorn
 
@@ -12,12 +14,15 @@ from pydantic_settings import (
 )
 from typesense.configuration import NodeConfigDict, ConfigDict
 from typesense.types.document import SearchParameters
+from starlette.applications import Starlette
+from starlette.routing import Mount, Route
+
+from sites.server import SiteDispatcher, SiteRegistry, create_site_server
 
 mcp = MCPServer("HBG Typesense MCP")
 
 
 class Settings(BaseSettings, extra="ignore"):
-    development: bool = False
     listen_host: str = "0.0.0.0"
     listen_port: int = 8000
     typesense_api_key: str = ""
@@ -32,6 +37,9 @@ class Settings(BaseSettings, extra="ignore"):
     log_backup_count: int = 5
     log_to_console: bool = True
     mcp_auth_token: str = ""
+    disable_auth: bool = False
+    enable_legacy_endpoint: bool = True
+    site_cache_ttl: int = 600
 
     model_config = SettingsConfigDict(env_file=".env")
 
@@ -83,6 +91,30 @@ class BearerTokenMiddleware:
             return
 
         await self.app(scope, receive, send)
+
+
+def is_loopback(host: str) -> bool:
+    """True if the listen address is only reachable from this machine."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def with_auth(app, settings: Settings):
+    """Require the bearer token unless DISABLE_AUTH=true and the server only listens on loopback."""
+    if not settings.disable_auth:
+        return BearerTokenMiddleware(app, settings.mcp_auth_token)
+    if not is_loopback(settings.listen_host):
+        raise ValueError(
+            f"DISABLE_AUTH=true is only allowed when LISTEN_HOST is a loopback address "
+            f"(127.0.0.1, ::1 or localhost), not {settings.listen_host!r}.")
+    logging.getLogger("hbg").warning(
+        "DISABLE_AUTH=true: bearer token authentication is OFF (listening on %s only).",
+        settings.listen_host)
+    return app
 
 
 @mcp.tool()
@@ -201,22 +233,62 @@ async def search(
     )
     return results
 
+def build_app(settings: Settings) -> Starlette:
+    """Assemble all endpoints into one ASGI app.
+
+    - /{collection}/mcp: one endpoint per site; the collection is fixed by the URL.
+    - /mcp: legacy endpoint where the model passes collection_name (optional).
+    """
+    transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=settings.allowed_hosts.split(","),
+        allowed_origins=settings.allowed_origins.split(","),
+    )
+    http_options = dict(
+        stateless_http=True,
+        host=settings.listen_host,
+        transport_security=transport_security,
+    )
+
+    def client():
+        """Resolve the client at call time so tests can replace it."""
+        return typesense_client
+
+    registry = SiteRegistry(client, ttl=settings.site_cache_ttl)
+    events_server = create_site_server(client, registry, with_events=True)
+    basic_server = create_site_server(client, registry, with_events=False)
+    servers = [events_server, basic_server]
+
+    routes = [
+        Mount(
+            "/{collection}",
+            app=SiteDispatcher(
+                registry,
+                events_app=events_server.streamable_http_app(**http_options),
+                basic_app=basic_server.streamable_http_app(**http_options),
+            ),
+        ),
+    ]
+    if settings.enable_legacy_endpoint:
+        routes.append(Route("/mcp", endpoint=mcp.streamable_http_app(**http_options)))
+        servers.append(mcp)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        """Run the session manager of every mounted MCP server."""
+        async with AsyncExitStack() as stack:
+            for server in servers:
+                await stack.enter_async_context(server.session_manager.run())
+            yield
+
+    return Starlette(routes=routes, lifespan=lifespan)
+
+
 if __name__ == "__main__":
     logger = logging.getLogger("hbg")
     logger.info(
         "Starting Typesense MCP on %s:%s with allowed hosts %s and allowed origins %s", settings.listen_host, settings.listen_port, settings.allowed_hosts, settings.allowed_origins)
-    app = BearerTokenMiddleware(
-        mcp.streamable_http_app(
-            stateless_http=True,
-            host=settings.listen_host,
-            transport_security=TransportSecuritySettings(
-                enable_dns_rebinding_protection=True,
-                allowed_hosts=settings.allowed_hosts.split(","),
-                allowed_origins=settings.allowed_origins.split(","),
-            ),
-        ),
-        settings.mcp_auth_token,
-    )
+    app = with_auth(build_app(settings), settings)
     try:
         uvicorn.run(
             app,

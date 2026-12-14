@@ -9,6 +9,7 @@ dependencies = [
     "pydantic>=2.13.4",
     "pydantic-settings>=2.15.0",
     "typesense>=2.0.0",
+    "tzdata>=2026.6",
     "uvicorn>=0.52.4",
 ]
 
